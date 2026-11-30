@@ -336,12 +336,15 @@ installer protects `tacklecast_settings.json`, `logs/`, `recordings/`, and
 Close other instances of TackleCast in the same install folder before selecting
 **Restart to update**. The helper waits for the old process to exit, locks the
 install, and saves the originals and a recovery journal before replacing any
-files. Startup restores the originals if a transaction was interrupted. If the
-main executable cannot start, run the staged executable with `--recover-update`
+files. Startup restores the originals if a transaction was interrupted. On
+Windows, the staged helper waits for the main process to exit before restoring
+the executable, then relaunches the restored app. If the main executable cannot
+start, run the staged executable with `--recover-update`
 from its `payload` folder. On Linux, run
 `LD_LIBRARY_PATH="$PWD/lib" ./tacklecast --recover-update` there. If recovery
 fails, the staging folder retains the journal and backup for another attempt.
-Completed transactions are cleaned up on startup.
+Startup cleans up completed transactions and retries cleanup on subsequent
+launches if files are still in use.
 
 ### Signing release updates
 

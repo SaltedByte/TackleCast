@@ -1040,8 +1040,14 @@ fn format_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Locks portable installs and recovers a pending transaction before loading settings.
-pub fn prepare_startup() -> Result<Option<File>, String> {
+pub enum Startup {
+    Continue(Option<File>),
+    #[cfg(windows)]
+    RecoveryStarted,
+}
+
+/// Locks portable installs and handles pending recovery before loading settings.
+pub fn prepare_startup() -> Result<Startup, String> {
     install::startup(&current_exe_dir()?).map_err(|err| err.to_string())
 }
 

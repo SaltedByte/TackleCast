@@ -233,7 +233,9 @@ fn main() {
         eprintln!("failed to initialize logging: {error}");
     }
     let _update_lock = match updater::prepare_startup() {
-        Ok(lock) => lock,
+        Ok(updater::Startup::Continue(lock)) => lock,
+        #[cfg(windows)]
+        Ok(updater::Startup::RecoveryStarted) => return,
         Err(error) => {
             error!("Cannot start TackleCast during update recovery: {error}");
             std::process::exit(1);

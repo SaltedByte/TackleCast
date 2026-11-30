@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -10,10 +10,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
 
-use super::{current_version, SemVer};
+use super::{current_version, SemVer, Startup};
 
 const STAGING_ROOT: &str = ".update-staging";
 const STAGING_PREFIX: &str = "update-";
+const DISCARDED_PREFIX: &str = ".completed-";
 const LOCK_FILE: &str = ".update.lock";
 const JOURNAL: &str = "transaction.json";
 const COMPLETE: &str = "complete";
@@ -240,7 +241,10 @@ impl Workspace {
         let root = storage.parent().ok_or_else(invalid)?;
         if storage.file_name().is_none_or(|name| name != STAGING_ROOT)
             || payload.file_name().is_none_or(|name| name != "payload")
-            || !is_workspace_name(work)
+            || work
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !is_workspace_name(name))
             || exe != binary_path(payload)
             || !is_portable(root)
             || !directory_exists(storage)?
@@ -256,10 +260,8 @@ impl Workspace {
     }
 }
 
-fn is_workspace_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+fn is_workspace_name(name: &str) -> bool {
+    name.strip_prefix(STAGING_PREFIX)
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
 }
 
@@ -274,53 +276,106 @@ pub(super) fn create_staging(root: &Path) -> io::Result<TempDir> {
     Ok(work)
 }
 
-fn workspaces(root: &Path) -> io::Result<Vec<Workspace>> {
+fn staging_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
     let storage = root.join(STAGING_ROOT);
     if !metadata_if_exists(&storage)?.is_some_and(|meta| meta.is_dir() && !is_link(&meta)) {
         return Ok(Vec::new());
     }
-    let mut workspaces = Vec::new();
+    let mut directories = Vec::new();
     for entry in fs::read_dir(&storage)? {
-        let work = entry?.path();
-        if is_workspace_name(&work)
-            && metadata_if_exists(&work)?.is_some_and(|meta| meta.is_dir() && !is_link(&meta))
-        {
-            workspaces.push(Workspace {
-                root: root.into(),
-                work,
-            });
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|name| {
+            is_workspace_name(name.strip_prefix(DISCARDED_PREFIX).unwrap_or(name))
+        }) {
+            continue;
+        }
+        let work = entry.path();
+        if metadata_if_exists(&work)?.is_some_and(|meta| meta.is_dir() && !is_link(&meta)) {
+            directories.push(work);
         }
     }
-    Ok(workspaces)
+    Ok(directories)
+}
+
+fn workspaces(root: &Path) -> io::Result<impl Iterator<Item = Workspace> + '_> {
+    Ok(staging_directories(root)?
+        .into_iter()
+        .filter_map(move |work| {
+            work.file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| is_workspace_name(name))?;
+            Some(Workspace {
+                root: root.into(),
+                work,
+            })
+        }))
 }
 
 /// Keeps the application covered by a shared lock throughout its lifetime.
-pub(super) fn startup(root: &Path) -> io::Result<Option<File>> {
+pub(super) fn startup(root: &Path) -> io::Result<Startup> {
     let Some(lock) = open_install_lock(root)? else {
-        return Ok(None);
+        return Ok(Startup::Continue(None));
     };
-    loop {
-        lock_install(&lock, true)?;
-        let mut pending = false;
-        for workspace in workspaces(root)? {
-            if workspace.complete()? {
-                clean_completed(&workspace);
-            } else if workspace.pending()? {
-                pending = true;
-            }
+    lock_install(&lock, true)?;
+
+    #[cfg(windows)]
+    if let Some(workspace) = pending_after_cleanup(root)? {
+        // Windows cannot replace the running installed image. Run recovery from
+        // the staged image after this process has released its files and lock.
+        let payload = workspace.payload();
+        let exe = binary_path(&payload);
+        if !directory_exists(&payload)? || !is_regular_file(&fs::symlink_metadata(&exe)?) {
+            return Err(io::Error::other(
+                "Missing staged executable for update recovery",
+            ));
         }
-        if !pending {
-            return Ok(Some(lock));
-        }
+        Command::new(exe)
+            .args(["--recover-update", &std::process::id().to_string()])
+            .arg(std::env::current_dir().unwrap_or_else(|_| root.into()))
+            .args(std::env::args_os().skip(1))
+            .current_dir(payload)
+            .spawn()?;
+        return Ok(Startup::RecoveryStarted);
+    }
+
+    #[cfg(not(windows))]
+    while pending_after_cleanup(root)?.is_some() {
         lock.unlock()?;
         lock_install(&lock, false)?;
         for workspace in workspaces(root)? {
-            if workspace.pending()? {
-                recover(&workspace)?;
-            }
+            recover(&workspace)?;
         }
         lock.unlock()?;
+        lock_install(&lock, true)?;
     }
+    Ok(Startup::Continue(Some(lock)))
+}
+
+fn pending_after_cleanup(root: &Path) -> io::Result<Option<Workspace>> {
+    let mut pending = None;
+    for work in staging_directories(root)? {
+        let Some(name) = work.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name
+            .strip_prefix(DISCARDED_PREFIX)
+            .is_some_and(is_workspace_name)
+        {
+            let _ = fs::remove_dir_all(work);
+        } else if is_workspace_name(name) {
+            let workspace = Workspace {
+                root: root.into(),
+                work,
+            };
+            if workspace.complete()? {
+                clean_completed(&workspace);
+            } else if pending.is_none() && workspace.pending()? {
+                pending = Some(workspace);
+            }
+        }
+    }
+    Ok(pending)
 }
 
 fn clean_completed(workspace: &Workspace) {
@@ -329,7 +384,9 @@ fn clean_completed(workspace: &Workspace) {
     };
     // Rename before deleting anything so a partial Windows cleanup cannot
     // leave behind a journal that looks like an interrupted transaction.
-    let discarded = workspace.work.with_file_name(format!(".completed-{name}"));
+    let discarded = workspace
+        .work
+        .with_file_name(format!("{DISCARDED_PREFIX}{name}"));
     if fs::rename(&workspace.work, &discarded).is_ok() {
         let _ = fs::remove_dir_all(discarded);
     }
@@ -365,13 +422,25 @@ pub(super) fn run_helper(args: &[OsString]) -> Option<i32> {
         let workspace = Workspace::from_exe(&exe)?;
         let result = if mode == "--recover-update" && args.len() == 1 {
             with_exclusive_lock(&workspace, || recover(&workspace))
+        } else if mode == "--recover-update" && args.len() >= 3 {
+            wait_for_parent_arg(&args[1])
+                .and_then(|()| {
+                    with_exclusive_lock(&workspace, || {
+                        if !workspace.pending()? {
+                            return Ok(false);
+                        }
+                        recover(&workspace)?;
+                        Ok(true)
+                    })
+                })
+                .and_then(|recovered| {
+                    if recovered {
+                        relaunch(&workspace.root, Path::new(&args[2]), &args[3..])?;
+                    }
+                    Ok(())
+                })
         } else if mode == "--apply-update" && args.len() == 2 {
-            let pid = args[1]
-                .to_str()
-                .and_then(|arg| arg.parse().ok())
-                .filter(|&pid| pid != 0 && pid != std::process::id())
-                .ok_or_else(|| io::Error::other("Missing valid parent process ID"))?;
-            wait_for_parent(pid, PARENT_EXIT_TIMEOUT)
+            wait_for_parent_arg(&args[1])
                 .and_then(|()| {
                     with_exclusive_lock(&workspace, || {
                         if Some(read_version(&workspace.payload())?)
@@ -384,7 +453,7 @@ pub(super) fn run_helper(args: &[OsString]) -> Option<i32> {
                         apply(&workspace)
                     })
                 })
-                .and_then(|()| relaunch(&workspace.root))
+                .and_then(|()| relaunch(&workspace.root, &workspace.root, &[]))
         } else {
             Err(io::Error::other("Invalid updater arguments"))
         };
@@ -404,14 +473,23 @@ pub(super) fn run_helper(args: &[OsString]) -> Option<i32> {
     }
 }
 
-fn with_exclusive_lock(
+fn with_exclusive_lock<T>(
     workspace: &Workspace,
-    f: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let lock = open_install_lock(&workspace.root)?
         .ok_or_else(|| io::Error::other("Cannot lock this portable install for update"))?;
     lock_install(&lock, false)?;
     f()
+}
+
+fn wait_for_parent_arg(arg: &OsStr) -> io::Result<()> {
+    let pid = arg
+        .to_str()
+        .and_then(|arg| arg.parse().ok())
+        .filter(|&pid| pid != 0 && pid != std::process::id())
+        .ok_or_else(|| io::Error::other("Missing valid parent process ID"))?;
+    wait_for_parent(pid, PARENT_EXIT_TIMEOUT)
 }
 
 fn wait_for_parent(pid: u32, timeout: Duration) -> io::Result<()> {
@@ -687,26 +765,29 @@ fn sync_directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn relaunch(root: &Path) -> io::Result<()> {
+fn relaunch(root: &Path, launch_dir: &Path, args: &[OsString]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let launcher = root.join("run.sh");
         if fs::symlink_metadata(&launcher).is_ok_and(|meta| is_regular_file(&meta)) {
             return Command::new(launcher)
-                .current_dir(root)
+                .args(args)
+                .current_dir(launch_dir)
                 .env_remove("LD_LIBRARY_PATH")
                 .spawn()
                 .map(|_| ());
         }
         Command::new(binary_path(root))
-            .current_dir(root)
+            .args(args)
+            .current_dir(launch_dir)
             .env("LD_LIBRARY_PATH", root.join("lib"))
             .spawn()
             .map(|_| ())
     }
     #[cfg(not(target_os = "linux"))]
     Command::new(binary_path(root))
-        .current_dir(root)
+        .args(args)
+        .current_dir(launch_dir)
         .spawn()
         .map(|_| ())
 }
@@ -732,6 +813,13 @@ mod tests {
         .unwrap();
         fs::write(binary_path(&workspace.payload()), b"new application").unwrap();
         (root, stage, workspace)
+    }
+
+    fn application_lock(root: &Path) -> File {
+        let Startup::Continue(Some(lock)) = startup(root).unwrap() else {
+            panic!("expected startup to proceed with the portable install lock");
+        };
+        lock
     }
 
     #[test]
@@ -760,7 +848,7 @@ mod tests {
         ] {
             assert_eq!(fs::read(root.path().join(file)).unwrap(), b"user data");
         }
-        let _lock = startup(root.path()).unwrap().unwrap();
+        let _lock = application_lock(root.path());
         assert!(!workspace.work.exists());
         assert_eq!(
             fs::read(binary_path(root.path())).unwrap(),
@@ -769,7 +857,21 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovers_after_partial_replacement() {
+    fn startup_retries_cleanup_after_a_completed_workspace_was_renamed() {
+        let (root, _stage, workspace) = test_install();
+        let storage = root.path().join(STAGING_ROOT);
+        let discarded = storage.join(".completed-update-Abc123");
+        fs::rename(&workspace.work, &discarded).unwrap();
+        let unrelated = storage.join(".completed-update-");
+        fs::create_dir(&unrelated).unwrap();
+
+        let _lock = application_lock(root.path());
+        assert!(!discarded.exists());
+        assert!(unrelated.is_dir());
+    }
+
+    #[test]
+    fn recovers_after_partial_replacement() {
         let (root, _stage, workspace) = test_install();
         let payload = workspace.payload();
         fs::write(payload.join("new.dll"), b"new file").unwrap();
@@ -783,7 +885,10 @@ mod tests {
             fs::read(binary_path(root.path())).unwrap(),
             b"new application"
         );
-        let _lock = startup(root.path()).unwrap().unwrap();
+        // The Windows end-to-end test covers the handoff to a running helper.
+        #[cfg(windows)]
+        with_exclusive_lock(&workspace, || recover(&workspace)).unwrap();
+        let _lock = application_lock(root.path());
         assert_eq!(
             fs::read(binary_path(root.path())).unwrap(),
             b"old application"
@@ -803,22 +908,23 @@ mod tests {
         let executable = binary_path(root.path());
         fs::remove_file(&executable).unwrap();
         fs::create_dir(&executable).unwrap();
-        assert!(startup(root.path()).is_err());
+        assert!(with_exclusive_lock(&workspace, || recover(&workspace)).is_err());
         assert!(workspace.pending().unwrap());
         assert_eq!(
             fs::read(binary_path(&workspace.work.join("backup"))).unwrap(),
             b"old application"
         );
         fs::remove_dir(&executable).unwrap();
-        let _lock = startup(root.path()).unwrap().unwrap();
+        with_exclusive_lock(&workspace, || recover(&workspace)).unwrap();
+        let _lock = application_lock(root.path());
         assert_eq!(fs::read(&executable).unwrap(), b"old application");
     }
 
     #[test]
     fn another_instance_blocks_apply_without_discarding_staging() {
         let (root, _stage, workspace) = test_install();
-        let first = startup(root.path()).unwrap().unwrap();
-        let second = startup(root.path()).unwrap().unwrap();
+        let first = application_lock(root.path());
+        let second = application_lock(root.path());
         assert!(workspace.payload().exists());
         drop(first);
         let error = with_exclusive_lock(&workspace, || apply(&workspace)).unwrap_err();
