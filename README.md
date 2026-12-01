@@ -69,6 +69,16 @@ If the picture or sound is missing, check your HDMI and USB connections and the 
 
 For bugs or feature requests, [open an issue](https://github.com/SaltedByte/TackleCast/issues). Include your capture-card model, operating system, chosen capture mode, and the latest file from the app's **logs** folder.
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=saltedbyte%2Ftacklecast&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=saltedbyte/tacklecast&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=saltedbyte/tacklecast&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=saltedbyte/tacklecast&type=date&legend=top-left" />
+ </picture>
+</a>
+
 ## Acknowledgments
 
 - **[Wiktor Stawski (@wiktorstawski)](https://github.com/wiktorstawski)** — Frame-generation implementation and research, contributed in [PR #28](https://github.com/SaltedByte/TackleCast/pull/28).
