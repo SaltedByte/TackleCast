@@ -1,15 +1,12 @@
-//! MacroSilicon MS2109 capture cards (USB 534D:2109) declare 96 kHz mono, but
-//! the samples are interleaved 48 kHz stereo, and the stream starts with one
-//! unpaired sample. Linux corrects this in ALSA's USB quirks (a 48 kHz stereo
-//! format and a 2-byte `stream_offset_adj`). Windows exposes the declared
-//! format, so the input stream decodes it here.
+//! Affected MS2109 devices transmit `[R0, L1, R1, ...]` as a mono stream
+//! at twice the stereo frame rate. Drop the initial unpaired right sample,
+//! as ALSA does at USB stream start: <https://git.kernel.org/linus/1b7ecc241a67>.
 
 pub const STEREO_RATE: u32 = 48_000;
 pub const STEREO_CHANNELS: u16 = 2;
 
-/// Only the declared native format holds the interleaved stereo samples. A
-/// different shared-mode format has already been resampled or mixed by the
-/// audio engine, so it cannot be decoded.
+/// WASAPI exposes the shared-mode mix format, not the USB descriptor. Once
+/// Windows has resampled or mixed these samples, the pairs cannot be recovered.
 #[cfg(any(target_os = "windows", test))]
 pub fn is_declared_format(sample_rate: u32, channels: u16) -> bool {
     sample_rate == STEREO_RATE * 2 && channels == 1

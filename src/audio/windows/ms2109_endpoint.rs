@@ -2,22 +2,38 @@
 //!
 //! CPAL 0.15 exposes neither the endpoint's `IMMDevice` nor its ID, only the
 //! friendly name it reads from the endpoint's `PKEY_Device_FriendlyName`. The
-//! selected input is therefore located among all active endpoints by that
-//! exact property. The unique match must be a capture endpoint whose PnP
-//! parent is the MS2109 USB audio interface, revision 2100.
+//! selected input is therefore located among the active capture endpoints by
+//! that exact property. The endpoint's PnP identity then follows documented
+//! Core Audio and Configuration Manager calls; an endpoint ID string is
+//! opaque, so no device instance ID is derived from it:
+//!
+//! 1. The endpoint's `IDeviceTopology` is a single connector connected to the
+//!    adapter device that streams for it. `IConnector::GetDeviceIdConnectedTo`
+//!    returns that adapter's device ID, which `IMMDeviceEnumerator::GetDevice`
+//!    accepts.
+//! 2. The adapter's property store holds `PKEY_Device_InstanceId`, the device
+//!    instance ID of the devnode its driver serves. For the MS2109 that is the
+//!    USB audio interface, `USB\VID_534D&PID_2109&MI_02\...`.
+//! 3. That devnode's hardware IDs must include the MS2109 revision 2100.
+//!
+//! The endpoint's own `PKEY_Device_InstanceId` is not used: it was observed
+//! empty (`VT_EMPTY`) on Windows 11 build 26100.
 
 use cpal::traits::DeviceTrait;
-use windows::core::{Interface, PCWSTR};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW, CM_DRP_HARDWAREID,
-    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+    CM_Get_DevNode_Registry_PropertyW, CM_Locate_DevNodeW, CM_DRP_HARDWAREID,
+    CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL, CR_SUCCESS,
 };
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{
+    PKEY_Device_FriendlyName, PKEY_Device_InstanceId,
+};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    eAll, eCapture, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
+    eCapture, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED, STGM_READ,
@@ -38,7 +54,16 @@ pub fn is_ms2109_input(device: &cpal::Device) -> bool {
     unsafe {
         // COM may already be initialized on this thread, in either apartment.
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let matched = unique_capture_endpoint(&name).is_some_and(|endpoint| is_ms2109(&endpoint));
+        // Every COM reference is released at the end of this statement,
+        // before COM is uninitialized.
+        let matched =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .ok()
+                .and_then(|enumerator| {
+                    let endpoint = capture_endpoint_named(&enumerator, &name)?;
+                    adapter_instance_id(&enumerator, &endpoint)
+                })
+                .is_some_and(|instance| devnode_is_ms2109(&instance));
         if initialized {
             CoUninitialize();
         }
@@ -46,78 +71,122 @@ pub fn is_ms2109_input(device: &cpal::Device) -> bool {
     }
 }
 
-unsafe fn unique_capture_endpoint(name: &str) -> Option<IMMDevice> {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+/// The only active capture endpoint named `name`. Render endpoints are not
+/// enumerated, so an output sharing the name does not make it ambiguous.
+unsafe fn capture_endpoint_named(
+    enumerator: &IMMDeviceEnumerator,
+    name: &str,
+) -> Option<IMMDevice> {
     let endpoints = enumerator
-        .EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)
+        .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
         .ok()?;
     let count = endpoints.GetCount().ok()?;
-    let endpoint = unique_by_name(
+    unique_by_name(
         name,
         (0..count).map(|index| {
             let endpoint = endpoints.Item(index).map_err(drop)?;
-            let name = friendly_name(&endpoint)?;
+            // Decoded as CPAL decodes it, unpaired surrogates included.
+            let name = string_property(
+                &endpoint,
+                &PKEY_Device_FriendlyName,
+                String::from_utf16_lossy,
+            )?;
             Ok((endpoint, name))
         }),
-    )?;
-    (endpoint.cast::<IMMEndpoint>().ok()?.GetDataFlow().ok()? == eCapture).then_some(endpoint)
+    )
 }
 
-/// The endpoint name as CPAL reads it; `None` when the property is not a string.
-unsafe fn friendly_name(endpoint: &IMMDevice) -> Result<Option<String>, ()> {
-    let store = endpoint.OpenPropertyStore(STGM_READ).map_err(drop)?;
-    let mut value = store.GetValue(&PKEY_Device_FriendlyName).map_err(drop)?;
-    let fields = &value.Anonymous.Anonymous;
-    let name = if fields.vt == VT_LPWSTR {
-        let text = fields.Anonymous.pwszVal;
-        (!text.is_null()).then(|| String::from_utf16_lossy(text.as_wide()))
-    } else {
-        None
-    };
-    let _ = PropVariantClear(&mut value);
-    Ok(name)
+/// The NUL-terminated device instance ID of the adapter device that the
+/// endpoint's single connector is connected to.
+unsafe fn adapter_instance_id(
+    enumerator: &IMMDeviceEnumerator,
+    endpoint: &IMMDevice,
+) -> Option<Vec<u16>> {
+    let topology: IDeviceTopology = endpoint.Activate(CLSCTX_ALL, None).ok()?;
+    let adapter_id = CoTaskString(
+        topology
+            .GetConnector(0)
+            .ok()?
+            .GetDeviceIdConnectedTo()
+            .ok()?,
+    );
+    let adapter = enumerator.GetDevice(PCWSTR(adapter_id.0 .0)).ok()?;
+    string_property(&adapter, &PKEY_Device_InstanceId, |id| {
+        id.iter().copied().chain([0]).collect()
+    })
+    .ok()?
 }
 
-/// An endpoint's device instance is `SWD\MMDEVAPI\<endpoint ID>`; its parent
-/// is the audio function that the driver exposes the endpoint for.
-unsafe fn is_ms2109(endpoint: &IMMDevice) -> bool {
-    let Ok(id) = endpoint.GetId() else {
-        return false;
-    };
-    let instance: Vec<u16> = r"SWD\MMDEVAPI\"
-        .encode_utf16()
-        .chain(id.as_wide().iter().copied())
-        .chain([0])
-        .collect();
-    CoTaskMemFree(Some(id.0.cast()));
-    let (mut node, mut parent) = (0u32, 0u32);
+/// Reads a string property, decoding its UTF-16 text with `decode`. A value
+/// that is not a non-null `VT_LPWSTR` gives `Ok(None)`.
+unsafe fn string_property<T>(
+    device: &IMMDevice,
+    key: &PROPERTYKEY,
+    decode: impl FnOnce(&[u16]) -> T,
+) -> Result<Option<T>, ()> {
+    let store = device.OpenPropertyStore(STGM_READ).map_err(drop)?;
+    let value = PropVariant(store.GetValue(key).map_err(drop)?);
+    let fields = &value.0.Anonymous.Anonymous;
+    if fields.vt != VT_LPWSTR {
+        return Ok(None);
+    }
+    // `vt` selects `pwszVal`: a NUL-terminated string owned by the
+    // PROPVARIANT, valid until `PropVariantClear`. `as_wide` stops at the NUL.
+    let text = fields.Anonymous.pwszVal;
+    Ok((!text.is_null()).then(|| decode(text.as_wide())))
+}
+
+/// `instance` is a NUL-terminated device instance ID.
+unsafe fn devnode_is_ms2109(instance: &[u16]) -> bool {
+    let mut node = 0u32;
     if CM_Locate_DevNodeW(
         &mut node,
         PCWSTR(instance.as_ptr()),
         CM_LOCATE_DEVNODE_NORMAL,
     ) != CR_SUCCESS
-        || CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS
     {
         return false;
     }
-    let mut ids = [0u16; 2048];
-    let mut bytes = std::mem::size_of_val(&ids) as u32;
-    if CM_Get_DevNode_Registry_PropertyW(
-        parent,
+    // Without a buffer the call reports the list's size in bytes.
+    let mut bytes = 0u32;
+    if CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_HARDWAREID, None, None, &mut bytes, 0)
+        != CR_BUFFER_SMALL
+        || !bytes.is_multiple_of(2)
+    {
+        return false;
+    }
+    let mut ids = vec![0u16; bytes as usize / 2];
+    CM_Get_DevNode_Registry_PropertyW(
+        node,
         CM_DRP_HARDWAREID,
         None,
         Some(ids.as_mut_ptr().cast()),
         &mut bytes,
         0,
-    ) != CR_SUCCESS
-    {
-        return false;
+    ) == CR_SUCCESS
+        && ids
+            .get(..bytes as usize / 2)
+            .is_some_and(lists_ms2109_hardware_id)
+}
+
+/// Owns a `PROPVARIANT` from `IPropertyStore::GetValue`.
+struct PropVariant(PROPVARIANT);
+
+impl Drop for PropVariant {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PropVariantClear(&mut self.0);
+        }
     }
-    let len = (bytes as usize / 2).min(ids.len());
-    String::from_utf16_lossy(&ids[..len])
-        .split('\0')
-        .any(is_ms2109_hardware_id)
+}
+
+/// Owns a string that a COM method allocated for its caller.
+struct CoTaskString(PWSTR);
+
+impl Drop for CoTaskString {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0 .0.cast())) }
+    }
 }
 
 /// The only candidate named exactly `name`. No match, several matches, or a
@@ -136,6 +205,13 @@ fn unique_by_name<T>(
     found
 }
 
+/// `ids` is a `REG_MULTI_SZ` hardware ID list: NUL-separated UTF-16 strings.
+/// An entry that is not valid UTF-16 matches nothing.
+fn lists_ms2109_hardware_id(ids: &[u16]) -> bool {
+    ids.split(|&unit| unit == 0)
+        .any(|id| String::from_utf16(id).is_ok_and(|id| is_ms2109_hardware_id(&id)))
+}
+
 fn is_ms2109_hardware_id(id: &str) -> bool {
     let id = id.as_bytes();
     if id.len() < HARDWARE_ID.len() {
@@ -152,11 +228,19 @@ fn is_ms2109_hardware_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpal::traits::HostTrait;
 
     const NAME: &str = "Digital Audio Interface (USB3. 0 capture)";
 
     fn named(item: u8, name: &str) -> Result<(u8, Option<String>), ()> {
         Ok((item, Some(name.to_string())))
+    }
+
+    fn multi_sz(ids: &[&str]) -> Vec<u16> {
+        ids.iter()
+            .flat_map(|id| id.encode_utf16().chain([0]))
+            .chain([0])
+            .collect()
     }
 
     #[test]
@@ -197,5 +281,70 @@ mod tests {
         ] {
             assert!(!is_ms2109_hardware_id(id), "{id}");
         }
+    }
+
+    #[test]
+    fn any_entry_of_the_hardware_id_list_identifies_the_ms2109() {
+        // The list Windows reports for the MS2109 audio interface.
+        let audio = [
+            r"USB\VID_534D&PID_2109&REV_2100&MI_02",
+            r"USB\VID_534D&PID_2109&MI_02",
+        ];
+        assert!(lists_ms2109_hardware_id(&multi_sz(&audio)));
+        let mut reversed = audio;
+        reversed.reverse();
+        assert!(lists_ms2109_hardware_id(&multi_sz(&reversed)));
+        // The size Windows reports may leave out the final terminator.
+        let unterminated: Vec<u16> = audio[0].encode_utf16().collect();
+        assert!(lists_ms2109_hardware_id(&unterminated));
+
+        let other_revision = multi_sz(&[
+            r"USB\VID_534D&PID_2109&REV_2101&MI_02",
+            r"USB\VID_534D&PID_2109&MI_02",
+        ]);
+        assert!(!lists_ms2109_hardware_id(&other_revision));
+        let virtual_adapter = multi_sz(&[r"ROOT\UNNAMED_DEVICE"]);
+        assert!(!lists_ms2109_hardware_id(&virtual_adapter));
+        assert!(!lists_ms2109_hardware_id(&[]));
+        assert!(!lists_ms2109_hardware_id(&[0, 0]));
+    }
+
+    #[test]
+    fn hardware_ids_are_not_decoded_lossily() {
+        // An unpaired surrogate would decode to U+FFFD; the entry must not
+        // match, nor hide a valid entry after it.
+        let mut corrupted: Vec<u16> = HARDWARE_ID.encode_utf16().collect();
+        corrupted.push(0xD800);
+        assert!(!lists_ms2109_hardware_id(&corrupted));
+        corrupted.push(0);
+        corrupted.extend(multi_sz(&[HARDWARE_ID]));
+        assert!(lists_ms2109_hardware_id(&corrupted));
+    }
+
+    #[test]
+    #[ignore = "requires a connected MS2109 (REV_2100) whose WASAPI mix format is 96 kHz mono; read-only"]
+    fn hardware_connected_ms2109_is_the_only_detected_input() {
+        let host = super::super::preferred_audio_host();
+        let detected: Vec<_> = host
+            .input_devices()
+            .expect("active WASAPI inputs")
+            .filter(is_ms2109_input)
+            .collect();
+        assert_eq!(
+            detected.len(),
+            1,
+            "exactly one input must resolve to the MS2109"
+        );
+        let config = detected[0]
+            .default_input_config()
+            .expect("shared-mode mix format");
+        assert!(
+            crate::audio::ms2109::is_declared_format(config.sample_rate().0, config.channels()),
+            "{config:?}"
+        );
+        eprintln!(
+            "Detected MS2109 input: {:?}, {config:?}",
+            detected[0].name()
+        );
     }
 }
