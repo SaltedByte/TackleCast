@@ -1,4 +1,5 @@
 pub mod common;
+mod ms2109;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -437,6 +438,21 @@ impl AudioPassthrough {
     }
 }
 
+/// The real MS2109 in its declared format carries 48 kHz stereo. Linux needs no
+/// check: ALSA's USB quirk already exposes it as 48 kHz stereo.
+fn ms2109_stereo_input(device: &cpal::Device, config: &StreamConfig) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        ms2109::is_declared_format(config.sample_rate.0, config.channels)
+            && self::windows::is_ms2109_input(device)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (device, config);
+        false
+    }
+}
+
 fn build_input_stream(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -548,9 +564,15 @@ where
     T: Sample + SizedSample,
     f32: FromSample<T>,
 {
-    let in_channels = config.channels as usize;
+    // MS2109 audio is converted and resampled from its decoded stereo format.
+    let mut stereo_decoder = ms2109_stereo_input(device, config).then(ms2109::StereoDecoder::new);
+    let (in_channels, in_rate) = if stereo_decoder.is_some() {
+        info!("MS2109 audio input: decoding 96 kHz mono as 48 kHz stereo");
+        (ms2109::STEREO_CHANNELS as usize, ms2109::STEREO_RATE)
+    } else {
+        (config.channels as usize, config.sample_rate.0)
+    };
     let target_channels = target_channels as usize;
-    let in_rate = config.sample_rate.0;
 
     let mut resampler = AudioResampler::new(in_rate, target_sample_rate, target_channels);
 
@@ -564,9 +586,11 @@ where
         config,
         move |data: &[T], _| {
             scratch_f32.clear();
-            scratch_f32.reserve(data.len());
-            for &sample in data {
-                scratch_f32.push(f32::from_sample(sample));
+            let samples = data.iter().copied().map(f32::from_sample);
+            if let Some(decoder) = &mut stereo_decoder {
+                decoder.process(samples, &mut scratch_f32);
+            } else {
+                scratch_f32.extend(samples);
             }
             diagnostics.record_input_callback(&scratch_f32);
 

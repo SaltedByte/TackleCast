@@ -5,6 +5,9 @@ use tracing::info;
 use crate::audio::common::ResolvedInput;
 use crate::devices::{find_audio_input_for_video, AudioDevice, DIRECTSHOW_AUDIO_INDEX};
 
+mod ms2109_endpoint;
+pub use ms2109_endpoint::is_ms2109_input;
+
 pub fn preferred_audio_host() -> Host {
     if let Ok(host) = cpal::host_from_id(cpal::HostId::Wasapi) {
         return host;
