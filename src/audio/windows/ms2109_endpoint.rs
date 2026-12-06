@@ -33,7 +33,6 @@ use windows::Win32::Media::Audio::{
     eCapture, IDeviceTopology, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
 };
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED, STGM_READ,
@@ -48,9 +47,22 @@ const HARDWARE_ID: &str = r"USB\VID_534D&PID_2109&REV_2100";
 /// endpoint and that endpoint belongs to the MS2109. Ambiguity and every
 /// failure return false.
 pub fn is_ms2109_input(device: &cpal::Device) -> bool {
-    let Ok(name) = device.name() else {
+    matches_stable_name(|| device.name().ok(), is_ms2109_endpoint_named)
+}
+
+// Another device could become the only match if the selected device was
+// renamed during enumeration. Recheck the selected device, not the match.
+fn matches_stable_name(
+    mut selected_name: impl FnMut() -> Option<String>,
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(name) = selected_name() else {
         return false;
     };
+    probe(&name) && selected_name().as_deref() == Some(name.as_str())
+}
+
+fn is_ms2109_endpoint_named(name: &str) -> bool {
     unsafe {
         // COM may already be initialized on this thread, in either apartment.
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -60,7 +72,7 @@ pub fn is_ms2109_input(device: &cpal::Device) -> bool {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .ok()
                 .and_then(|enumerator| {
-                    let endpoint = capture_endpoint_named(&enumerator, &name)?;
+                    let endpoint = capture_endpoint_named(&enumerator, name)?;
                     adapter_instance_id(&enumerator, &endpoint)
                 })
                 .is_some_and(|instance| devnode_is_ms2109(&instance));
@@ -125,8 +137,8 @@ unsafe fn string_property<T>(
     decode: impl FnOnce(&[u16]) -> T,
 ) -> Result<Option<T>, ()> {
     let store = device.OpenPropertyStore(STGM_READ).map_err(drop)?;
-    let value = PropVariant(store.GetValue(key).map_err(drop)?);
-    let fields = &value.0.Anonymous.Anonymous;
+    let value = store.GetValue(key).map_err(drop)?;
+    let fields = &value.Anonymous.Anonymous;
     if fields.vt != VT_LPWSTR {
         return Ok(None);
     }
@@ -167,17 +179,6 @@ unsafe fn devnode_is_ms2109(instance: &[u16]) -> bool {
         && ids
             .get(..bytes as usize / 2)
             .is_some_and(lists_ms2109_hardware_id)
-}
-
-/// Owns a `PROPVARIANT` from `IPropertyStore::GetValue`.
-struct PropVariant(PROPVARIANT);
-
-impl Drop for PropVariant {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = PropVariantClear(&mut self.0);
-        }
-    }
 }
 
 /// Owns a string that a COM method allocated for its caller.
@@ -241,6 +242,21 @@ mod tests {
             .flat_map(|id| id.encode_utf16().chain([0]))
             .chain([0])
             .collect()
+    }
+
+    #[test]
+    fn selected_input_must_keep_its_name_during_the_probe() {
+        for (after, expected) in [
+            (Some(NAME), true),
+            (Some("Microphone"), false),
+            (None, false),
+        ] {
+            let mut names = [Some(NAME), after].into_iter();
+            assert_eq!(
+                matches_stable_name(|| names.next().flatten().map(str::to_owned), |n| n == NAME),
+                expected
+            );
+        }
     }
 
     #[test]

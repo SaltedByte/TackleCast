@@ -74,7 +74,9 @@ Hardware regression checklist (unit tests do not replace these checks):
   reports the missing input, without silently opening the default microphone.
 - On an MS2109 (`534d:2109`, revision `2100`), play a known left-only signal
   followed by a right-only signal over HDMI. Check their order at the stereo
-  output on first open, after restarting audio, and after USB reconnection.
+  output on first open and after USB reconnection. Keep a second shared-mode
+  client recording from the same input, reopen TackleCast at different times,
+  and verify both sides on each run.
 - Native DX12 startup and FSR/RTX VSR on supported hardware without a proxy.
 - Local proxy diagnostic: a warning is logged, startup is not deliberately
   blocked, and the proxy file is unchanged. Repeat without the proxy if startup
@@ -108,9 +110,11 @@ Input and output streams use their native configurations. Mono is duplicated to 
 On Windows, some MacroSilicon MS2109 capture devices report mono while delivering
 alternating left and right samples. For USB `534d:2109`, revision `2100`, TackleCast
 interprets a 96 kHz mono WASAPI input as 48 kHz stereo **before** channel conversion
-and resampling. If the capture endpoint cannot be identified unambiguously, or
-the mix format is different, normal audio processing applies. This workaround
-does not change DirectShow capture or Linux audio.
+and resampling. CPAL 0.15 does not expose the selected endpoint ID. TackleCast
+requires a unique active capture name and checks the selected device's name
+again after probing. This is not an atomic identity check: avoid renaming or
+replacing endpoints during stream setup. A failed check or a different mix
+format leaves normal audio processing in place. DirectShow and Linux are unchanged.
 
 Surround-to-stereo conversion retains center dialogue, LFE, and surround speakers with normalized gains. It assumes conventional interleaved order: FL, FR, FC, LFE, BL, BR, SL, SR. Quad omits FC/LFE, 5.0 omits LFE, and 6.1 uses BC/SL/SR after LFE. CPAL does not report speaker masks; configure a source with a different speaker order for stereo PCM or route it to this order.
 

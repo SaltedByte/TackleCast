@@ -24,7 +24,9 @@ enum Next {
     /// The unpaired sample at stream start, dropped as ALSA does.
     Unpaired,
     Left,
-    Right(f32),
+    AwaitingRight {
+        left: f32,
+    },
 }
 
 impl StereoDecoder {
@@ -47,12 +49,14 @@ impl StereoDecoder {
             Next::Unpaired => {
                 input.next();
             }
-            Next::Right(left) => output.push(left),
+            Next::AwaitingRight { left } => output.push(left),
             Next::Left => {}
         }
         output.extend(input);
         self.next = if (output.len() - start) % 2 == 1 {
-            Next::Right(output.pop().unwrap())
+            Next::AwaitingRight {
+                left: output.pop().unwrap(),
+            }
         } else {
             Next::Left
         };
