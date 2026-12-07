@@ -56,10 +56,18 @@ fn matches_stable_name(
     mut selected_name: impl FnMut() -> Option<String>,
     probe: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let Some(name) = selected_name() else {
+    // CPAL 0.15's WASAPI name() expects OpenPropertyStore to succeed.
+    // Catch only that lookup, not the hardware probe. After an unwind we
+    // return false without calling the name reader again.
+    let mut try_name = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut selected_name))
+            .ok()
+            .flatten()
+    };
+    let Some(name) = try_name() else {
         return false;
     };
-    probe(&name) && selected_name().as_deref() == Some(name.as_str())
+    probe(&name) && try_name().as_deref() == Some(name.as_str())
 }
 
 fn is_ms2109_endpoint_named(name: &str) -> bool {
@@ -256,6 +264,30 @@ mod tests {
                 matches_stable_name(|| names.next().flatten().map(str::to_owned), |n| n == NAME),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn property_store_panic_on_either_name_read_skips_the_workaround() {
+        for failed_read in [1, 2] {
+            let mut reads = 0;
+            let mut probed = false;
+            let matched = matches_stable_name(
+                || {
+                    reads += 1;
+                    if reads == failed_read {
+                        panic!("could not open property store");
+                    }
+                    Some(NAME.to_owned())
+                },
+                |_| {
+                    probed = true;
+                    true
+                },
+            );
+            assert!(!matched);
+            assert_eq!(reads, failed_read);
+            assert_eq!(probed, failed_read == 2);
         }
     }
 
