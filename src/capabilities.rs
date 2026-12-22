@@ -260,6 +260,44 @@ pub fn supported_video_formats(
     formats
 }
 
+/// Rank attempts for opening a stream without changing the menu or requested FPS.
+/// The GPU probe can allocate a decoder, so only run it when it can change the order.
+pub fn capture_format_attempts(
+    caps: &DeviceCapabilities,
+    width: u32,
+    height: u32,
+    rate: FrameRate,
+    requested: VideoFormat,
+    gpu_mjpeg_available: impl FnOnce() -> bool,
+) -> Vec<VideoFormat> {
+    if requested != VideoFormat::Auto {
+        return vec![requested];
+    }
+
+    let mut formats = supported_video_formats(caps, &resolution_label(width, height), rate);
+    if formats.len() == 1 {
+        // Discovery unavailable or incomplete: let the driver negotiate.
+        return formats;
+    }
+    formats.retain(|format| *format != VideoFormat::Auto);
+
+    // NV12 uses 1.5 bytes/pixel. 300 MB/s is a preference threshold, not a
+    // measured USB limit. It covers 1440p59.94 and 1080p100 but spares 1080p60.
+    const HIGH_NV12_BYTES_PER_SEC: f64 = 300_000_000.0;
+    let nv12_bytes_per_sec = f64::from(width) * f64::from(height) * rate.as_f64() * 1.5;
+    if nv12_bytes_per_sec >= HIGH_NV12_BYTES_PER_SEC
+        && formats.starts_with(&[VideoFormat::Nv12, VideoFormat::Mjpeg])
+        && gpu_mjpeg_available()
+    {
+        tracing::info!(
+            "Auto prefers GPU MJPEG over NV12 ({:.1} MB/s raw) at {width}x{height} @ {rate} FPS",
+            nv12_bytes_per_sec / 1_000_000.0
+        );
+        formats.swap(0, 1);
+    }
+    formats
+}
+
 pub fn sanitize_draft_settings(draft: &mut Settings, caps: &DeviceCapabilities) {
     if caps.modes.is_empty() {
         return;
@@ -343,6 +381,66 @@ mod tests {
             rate: fps.into(),
         }
     }
+
+    #[test]
+    fn auto_promotes_gpu_mjpeg_only_at_high_bandwidth_and_keeps_fallbacks() {
+        use VideoFormat::*;
+        for (width, height, rate) in [
+            (2560, 1440, 60.into()),
+            (2560, 1440, FrameRate::new(60_000, 1001)),
+            (1920, 1080, 100.into()),
+            (3840, 2160, 30.into()),
+        ] {
+            let caps = DeviceCapabilities {
+                modes: [Yuy2, Mjpeg, Nv12]
+                    .map(|format| CaptureMode {
+                        format,
+                        width,
+                        height,
+                        rate,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_format_attempts(&caps, width, height, rate, Auto, || true),
+                [Mjpeg, Nv12, Yuy2]
+            );
+            assert_eq!(
+                capture_format_attempts(&caps, width, height, rate, Auto, || false),
+                [Nv12, Mjpeg, Yuy2]
+            );
+            for manual in [Nv12, Mjpeg, Yuy2] {
+                assert_eq!(
+                    capture_format_attempts(&caps, width, height, rate, manual, || panic!()),
+                    [manual]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_skips_gpu_probe_when_it_cannot_change_the_choice() {
+        use VideoFormat::*;
+        let caps = DeviceCapabilities {
+            modes: vec![
+                mode(Nv12, 60),
+                mode(Mjpeg, 60),
+                mode(Nv12, 120),
+                CaptureMode {
+                    rate: FrameRate::new(120_000, 1001),
+                    ..mode(Mjpeg, 120)
+                },
+            ],
+            ..Default::default()
+        };
+        let attempts = |rate| capture_format_attempts(&caps, 1920, 1080, rate, Auto, || panic!());
+        assert_eq!(attempts(60.into()), [Nv12, Mjpeg]);
+        assert_eq!(attempts(120.into()), [Nv12]);
+        assert_eq!(attempts(FrameRate::new(120_000, 1001)), [Mjpeg]);
+        assert_eq!(attempts(100.into()), [Auto]);
+    }
+
     #[test]
     fn no_rates_are_invented_between_disjoint_modes() {
         let caps = DeviceCapabilities {
