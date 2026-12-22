@@ -780,6 +780,28 @@ fn generate_motion_frame(width: u32, height: u32, frame_index: u64) -> CaptureFr
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "gpu-decode"))]
+fn init_mjpeg_decoder(
+    handles: Option<crate::dx12_interop::ImportHandles>,
+) -> Option<crate::gpu_decode::NvjpegDecoder> {
+    use crate::gpu_decode::NvjpegDecoder;
+    if let Some(handles) = handles {
+        info!("attempting zero-copy GPU decode with shared DX12 buffers");
+        if let Some(decoder) = NvjpegDecoder::try_new_shared(handles) {
+            return Some(decoder);
+        }
+        info!("zero-copy init failed, falling back to owned GPU decode");
+    }
+    NvjpegDecoder::try_new()
+}
+
+// This nvJPEG path allocates and publishes 4:2:2 planes. When promoting MJPEG
+// over a supported NV12 mode, require the stream probe to confirm that layout.
+#[cfg(any(test, all(target_os = "windows", feature = "gpu-decode")))]
+fn can_promote_mjpeg(pixel: format::Pixel) -> bool {
+    matches!(pixel, format::Pixel::YUVJ422P | format::Pixel::YUV422P)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_device_capture(
     device_name: String,
@@ -806,25 +828,28 @@ fn run_device_capture(
     ffmpeg::log::set_level(ffmpeg::log::Level::Error);
 
     let caps = crate::capabilities::get_device_capabilities(&device_name);
-    let resolution = crate::capabilities::resolution_label(requested_width, requested_height);
     let requested = VideoFormat::ALL
         .into_iter()
         .find(|value| value.ffmpeg_name() == requested_pixel_format)
         .unwrap_or(VideoFormat::Auto);
-    let attempts = if requested == VideoFormat::Auto {
-        let formats =
-            crate::capabilities::supported_video_formats(&caps, &resolution, requested_fps);
-        if formats.len() > 1 {
-            formats
-                .into_iter()
-                .filter(|f| *f != VideoFormat::Auto)
-                .collect::<Vec<_>>()
-        } else {
-            vec![VideoFormat::Auto]
-        }
-    } else {
-        vec![requested]
-    };
+    // Probe on the capture thread and reuse the actual decoder if Auto promotes
+    // MJPEG. DX12 handles alone don't guarantee a working CUDA/nvJPEG runtime.
+    #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
+    let mut preferred_decoder = None;
+    let attempts = crate::capabilities::capture_format_attempts(
+        &caps,
+        requested_width,
+        requested_height,
+        requested_fps,
+        requested,
+        #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
+        || {
+            preferred_decoder = init_mjpeg_decoder(shared_gpu_handles.take());
+            preferred_decoder.is_some()
+        },
+        #[cfg(not(all(target_os = "windows", feature = "gpu-decode")))]
+        || false,
+    );
     let mut last_error = None;
     for attempt in attempts {
         if stop_flag.load(Ordering::Relaxed) {
@@ -855,6 +880,8 @@ fn run_device_capture(
             audio_sink.clone(),
             &mut stream_started,
             &error_tx,
+            #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
+            preferred_decoder.take(),
             #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
             if attempt == VideoFormat::Mjpeg {
                 shared_gpu_handles.take()
@@ -897,6 +924,9 @@ fn run_device_capture_inner(
     audio_sink: Option<crate::audio::DirectShowAudioSink>,
     stream_started: &mut bool,
     error_tx: &Sender<String>,
+    #[cfg(all(target_os = "windows", feature = "gpu-decode"))] preferred_decoder: Option<
+        crate::gpu_decode::NvjpegDecoder,
+    >,
     #[cfg(all(target_os = "windows", feature = "gpu-decode"))] shared_gpu_handles: Option<
         crate::dx12_interop::ImportHandles,
     >,
@@ -1022,18 +1052,6 @@ fn run_device_capture_inner(
             decoder.height()
         ));
     }
-    if let Some(rate) = nominal_rate {
-        if !rate.equivalent(requested_fps) {
-            return Err(format!(
-                "Requested {requested_fps} FPS, but the device negotiated {rate} FPS"
-            ));
-        }
-        let _ = negotiated_tx.send(NegotiatedConfig {
-            width: decoder.width(),
-            height: decoder.height(),
-            fps: rate,
-        });
-    }
     let capture_format = actual_capture_format(decoder.id(), decoder.format());
     let capture_name = if decoder.id() == codec::Id::MJPEG {
         "MJPEG".to_string()
@@ -1052,6 +1070,25 @@ fn run_device_capture_inner(
                 "Requested format {requested}, but the device negotiated {capture_format}"
             ));
         }
+    }
+    #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
+    if preferred_decoder.is_some() && !can_promote_mjpeg(decoder.format()) {
+        return Err(format!(
+            "Auto could not confirm 4:2:2 MJPEG (probe reported {:?}), trying NV12",
+            decoder.format()
+        ));
+    }
+    if let Some(rate) = nominal_rate {
+        if !rate.equivalent(requested_fps) {
+            return Err(format!(
+                "Requested {requested_fps} FPS, but the device negotiated {rate} FPS"
+            ));
+        }
+        let _ = negotiated_tx.send(NegotiatedConfig {
+            width: decoder.width(),
+            height: decoder.height(),
+            fps: rate,
+        });
     }
     info!(
         "stream negotiated: {}x{} | {} | nominal rate {}",
@@ -1145,16 +1182,7 @@ fn run_device_capture_inner(
     // Try to initialize GPU-accelerated MJPEG decode (NVIDIA nvJPEG)
     #[cfg(all(target_os = "windows", feature = "gpu-decode"))]
     let mut gpu_decoder = if decoder.id() == codec::Id::MJPEG {
-        // Try zero-copy shared buffer mode first, then fall back to owned mode
-        if let Some(handles) = shared_gpu_handles {
-            info!("attempting zero-copy GPU decode with shared DX12 buffers");
-            crate::gpu_decode::NvjpegDecoder::try_new_shared(handles).or_else(|| {
-                info!("zero-copy init failed, falling back to owned GPU decode");
-                crate::gpu_decode::NvjpegDecoder::try_new()
-            })
-        } else {
-            crate::gpu_decode::NvjpegDecoder::try_new()
-        }
+        preferred_decoder.or_else(|| init_mjpeg_decoder(shared_gpu_handles))
     } else {
         None
     };
@@ -1833,6 +1861,16 @@ fn generate_test_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_mjpeg_requires_a_known_422_stream_layout() {
+        use format::Pixel;
+        assert!(can_promote_mjpeg(Pixel::YUVJ422P));
+        assert!(can_promote_mjpeg(Pixel::YUV422P));
+        assert!(!can_promote_mjpeg(Pixel::YUVJ420P));
+        assert!(!can_promote_mjpeg(Pixel::YUV444P));
+        assert!(!can_promote_mjpeg(Pixel::None));
+    }
 
     #[test]
     fn device_loss_and_eof_are_reported_without_retrying_permanent_errors() {
